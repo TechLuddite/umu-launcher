@@ -357,6 +357,34 @@ def enable_steam_game_drive(env: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def _get_nsenter_bus_names(env: dict[str, str]) -> list[str]:
+    """Return candidate D-Bus names for container re-entry in priority order.
+
+    The prefix-scoped bus derived from STEAM_COMPAT_APP_ID is always checked
+    first to preserve per-prefix isolation. When a non-zero numeric Steam
+    AppID is set via UMU_ID/GAMEID/SteamAppId, also include its bus name as a
+    fallback for Proton builds whose protonfixes overwrite STEAM_COMPAT_APP_ID
+    before the launcher service registers on D-Bus.
+    """
+    candidates: list[str] = []
+    if compat_app_id := env.get("STEAM_COMPAT_APP_ID", ""):
+        candidates.append(f"com.steampowered.App{compat_app_id}")
+
+    steam_app_id: str = ""
+    if umu_id := env.get("UMU_ID") or env.get("GAMEID", ""):
+        if match(r"^umu-[\d\w]+$", umu_id):
+            steam_app_id = umu_id.split("-", 1)[1]
+    elif env.get("SteamAppId"):
+        steam_app_id = env["SteamAppId"]
+
+    if steam_app_id.isascii() and steam_app_id.isdigit() and int(steam_app_id) > 0:
+        app_bus = f"com.steampowered.App{steam_app_id}"
+        if app_bus not in candidates:
+            candidates.append(app_bus)
+
+    return candidates
+
+
 def build_command(
     env: dict[str, str],
     layer: CompatLayer,
@@ -378,7 +406,11 @@ def build_command(
         )
 
     nsenter: tuple[str, ...] = ()
-    if (launch_client := layer.launch_client) and env.get("UMU_CONTAINER_NSENTER") == "1":
+    if (
+        (launch_client := layer.launch_client)
+        and env.get("UMU_CONTAINER_NSENTER") == "1"
+        and (candidate_buses := _get_nsenter_bus_names(env))
+    ):
         # launch_client is provided by the runtime layer (not arbitrary user input).
         # Resolve via PATH when needed so we execute a concrete binary.
         exe_path: str
@@ -397,14 +429,21 @@ def build_command(
                 [exe_path, "--list"], stdout=PIPE, stderr=PIPE
             ) as proc:  # nosec B603
                 out, err = proc.communicate()
-            bus_names = out.decode("utf-8").splitlines()
-            pfx_bus = "com.steampowered.App" + env["STEAM_COMPAT_APP_ID"]
-            if f"--bus-name={pfx_bus}" in bus_names:
-                nsenter = (exe_path, f"--bus-name={pfx_bus}", "--")
+            bus_names = set(out.decode("utf-8").splitlines())
+            matched_bus = next(
+                (bus for bus in candidate_buses if f"--bus-name={bus}" in bus_names),
+                None,
+            )
+            if matched_bus is not None:
+                nsenter = (exe_path, f"--bus-name={matched_bus}", "--")
                 env["PROTON_VERB"] = "runinprefix"
-                log.info("Re-entering container through bus '%s'", pfx_bus)
+                log.info("Re-entering container through bus '%s'", matched_bus)
                 break
-            log.info("Failed to find bus name %s (retry %s)", pfx_bus, trial + 1)
+            log.info(
+                "Failed to find bus name %s (retry %s)",
+                ", ".join(candidate_buses),
+                trial + 1,
+            )
             time.sleep(1)
 
     is_nsenter: bool = bool(nsenter)

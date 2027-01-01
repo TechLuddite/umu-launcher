@@ -3418,6 +3418,401 @@ class TestGameLauncher(unittest.TestCase):
         self.assertEqual(verb2, self.test_verb, "Expected a verb")
         self.assertEqual(exe, self.env["EXE"], "Expected the EXE")
 
+    def _setup_nsenter_build_env(self, game_id: str) -> tuple[Path, Path]:
+        """Prepare runtime files and environment for UMU_CONTAINER_NSENTER tests."""
+        Path(self.test_file, "proton").touch()
+        shim_path = Path(self.test_local_share_parent, "umu-shim")
+        shim_path.touch()
+
+        with (
+            patch("sys.argv", ["", self.test_exe]),
+            ThreadPoolExecutor() as thread_pool,
+        ):
+            os.environ["WINEPREFIX"] = str(Path(self.test_file).resolve())
+            os.environ["PROTONPATH"] = str(self.test_proton_dir.resolve())
+            os.environ["GAMEID"] = game_id
+            os.environ["STORE"] = ""
+            os.environ["RUNTIMEPATH"] = self.test_runtime_default[1]
+            os.environ["UMU_CONTAINER_NSENTER"] = "1"
+            result_args = __main__.parse_args()
+            result_env, result_dl = umu_run.check_env(self.env)
+            umu_run.download_proton(result_env, thread_pool, download=result_dl)
+            umu_run.setup_pfx(Path(self.env["WINEPREFIX"]))
+            umu_run.set_env(self.env, result_args)
+            umu_run.enable_steam_game_drive(self.env)
+
+        with patch.object(umu_runtime, "_install_umu", return_value=None):
+            umu_runtime.setup_umu(
+                self.test_local_share,
+                self.test_runtime_default,
+                self.test_session_pools,
+            )
+            copytree(
+                Path(self.test_user_share, "sniper_platform_0.20240125.75305"),
+                Path(self.test_local_share, "sniper_platform_0.20240125.75305"),
+                dirs_exist_ok=True,
+                symlinks=True,
+            )
+            for name in ("run", "run-in-sniper", "umu", "toolmanifest.vdf"):
+                copy(
+                    Path(self.test_user_share, name), Path(self.test_local_share, name)
+                )
+            pv_bin = Path(self.test_local_share, "pressure-vessel", "bin")
+            pv_bin.mkdir(parents=True, exist_ok=True)
+            launch_client = pv_bin.joinpath("steam-runtime-launch-client")
+            copy(
+                Path(
+                    self.test_user_share,
+                    "pressure-vessel",
+                    "bin",
+                    "steam-runtime-launch-client",
+                ),
+                launch_client,
+            )
+
+        return shim_path, launch_client.resolve(strict=True)
+
+    def _mock_popen_list(self, stdout_bytes: bytes) -> MagicMock:
+        """Create a Popen context-manager mock returning stdout_bytes."""
+        mock_proc = MagicMock()
+        mock_proc.__enter__.return_value = mock_proc
+        mock_proc.communicate.return_value = (stdout_bytes, b"")
+        return mock_proc
+
+    def test_build_command_nsenter_numeric_appid(self):
+        """Test UMU_CONTAINER_NSENTER matching numeric Steam AppID bus (GE-Proton 11-13+)."""
+        shim_path, launch_client = self._setup_nsenter_build_env("umu-1284210")
+        mock_runtime = umu_runtime.UmuRuntime(
+            "sniper",
+            "steamrt3",
+            "1628350",
+            "x86_64",
+            self.test_local_share.resolve(),
+        )
+        mock_proc = self._mock_popen_list(b"--bus-name=com.steampowered.App1284210\n")
+
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch("umu.umu_run.Popen", return_value=mock_proc) as mock_popen,
+            patch("umu.umu_run.time.sleep") as mock_sleep,
+        ):
+            test_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(
+            test_command,
+            (
+                str(launch_client),
+                "--bus-name=com.steampowered.App1284210",
+                "--",
+                str(Path(self.env["PROTONPATH"], "proton")),
+                "runinprefix",
+                self.env["EXE"],
+            ),
+        )
+        self.assertEqual(self.env["PROTON_VERB"], "runinprefix")
+        mock_popen.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    def test_build_command_nsenter_prefix_md5(self):
+        """Test UMU_CONTAINER_NSENTER matching legacy prefix MD5 bus."""
+        shim_path, launch_client = self._setup_nsenter_build_env("umu-1284210")
+        prefix_md5 = self.env["STEAM_COMPAT_APP_ID"]
+        mock_runtime = umu_runtime.UmuRuntime(
+            "sniper",
+            "steamrt3",
+            "1628350",
+            "x86_64",
+            self.test_local_share.resolve(),
+        )
+        mock_proc = self._mock_popen_list(
+            f"--bus-name=com.steampowered.App{prefix_md5}\n".encode()
+        )
+
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch("umu.umu_run.Popen", return_value=mock_proc) as mock_popen,
+            patch("umu.umu_run.time.sleep") as mock_sleep,
+        ):
+            test_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(
+            test_command,
+            (
+                str(launch_client),
+                f"--bus-name=com.steampowered.App{prefix_md5}",
+                "--",
+                str(Path(self.env["PROTONPATH"], "proton")),
+                "runinprefix",
+                self.env["EXE"],
+            ),
+        )
+        self.assertEqual(self.env["PROTON_VERB"], "runinprefix")
+        mock_popen.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    def test_build_command_nsenter_prefers_prefix_md5(self):
+        """Test UMU_CONTAINER_NSENTER prefers prefix MD5 bus over numeric AppID bus."""
+        shim_path, launch_client = self._setup_nsenter_build_env("umu-1284210")
+        prefix_md5 = self.env["STEAM_COMPAT_APP_ID"]
+        mock_runtime = umu_runtime.UmuRuntime(
+            "sniper",
+            "steamrt3",
+            "1628350",
+            "x86_64",
+            self.test_local_share.resolve(),
+        )
+        # List numeric AppID first in --list output to ensure priority is by candidate order
+        mock_proc = self._mock_popen_list(
+            (
+                "--bus-name=com.steampowered.App1284210\n"
+                f"--bus-name=com.steampowered.App{prefix_md5}\n"
+            ).encode()
+        )
+
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch("umu.umu_run.Popen", return_value=mock_proc) as mock_popen,
+            patch("umu.umu_run.time.sleep") as mock_sleep,
+        ):
+            test_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(
+            test_command,
+            (
+                str(launch_client),
+                f"--bus-name=com.steampowered.App{prefix_md5}",
+                "--",
+                str(Path(self.env["PROTONPATH"], "proton")),
+                "runinprefix",
+                self.env["EXE"],
+            ),
+        )
+        self.assertEqual(self.env["PROTON_VERB"], "runinprefix")
+        mock_popen.assert_called_once()
+        mock_sleep.assert_not_called()
+
+    def test_build_command_nsenter_umu_zero_ignores_app0(self):
+        """Test UMU_CONTAINER_NSENTER with GAMEID=umu-0 does not falsely match App0."""
+        shim_path, launch_client = self._setup_nsenter_build_env("umu-0")
+        prefix_md5 = self.env["STEAM_COMPAT_APP_ID"]
+        mock_runtime = umu_runtime.UmuRuntime(
+            "sniper",
+            "steamrt3",
+            "1628350",
+            "x86_64",
+            self.test_local_share.resolve(),
+        )
+        mock_proc = self._mock_popen_list(b"--bus-name=com.steampowered.App0\n")
+
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch("umu.umu_run.Popen", return_value=mock_proc) as mock_popen,
+            patch("umu.umu_run.time.sleep") as mock_sleep,
+        ):
+            test_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(len(test_command), 7)
+        self.assertNotIn("--bus-name=com.steampowered.App0", test_command)
+        self.assertEqual(self.env["PROTON_VERB"], "waitforexitandrun")
+        self.assertEqual(mock_popen.call_count, 5)
+        self.assertEqual(mock_sleep.call_count, 5)
+
+        # Prefix MD5 bus for umu-0 still matches normally
+        mock_proc_md5 = self._mock_popen_list(
+            f"--bus-name=com.steampowered.App{prefix_md5}\n".encode()
+        )
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch("umu.umu_run.Popen", return_value=mock_proc_md5) as mock_popen_md5,
+            patch("umu.umu_run.time.sleep") as mock_sleep_md5,
+        ):
+            md5_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(
+            md5_command,
+            (
+                str(launch_client),
+                f"--bus-name=com.steampowered.App{prefix_md5}",
+                "--",
+                str(Path(self.env["PROTONPATH"], "proton")),
+                "runinprefix",
+                self.env["EXE"],
+            ),
+        )
+        mock_popen_md5.assert_called_once()
+        mock_sleep_md5.assert_not_called()
+
+    def test_build_command_nsenter_non_numeric_gameid(self):
+        """Test UMU_CONTAINER_NSENTER with non-numeric GAMEID=umu-default ignores Appdefault."""
+        shim_path, _ = self._setup_nsenter_build_env("umu-default")
+        mock_runtime = umu_runtime.UmuRuntime(
+            "sniper",
+            "steamrt3",
+            "1628350",
+            "x86_64",
+            self.test_local_share.resolve(),
+        )
+        mock_proc = self._mock_popen_list(b"--bus-name=com.steampowered.Appdefault\n")
+
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch("umu.umu_run.Popen", return_value=mock_proc) as mock_popen,
+            patch("umu.umu_run.time.sleep") as mock_sleep,
+        ):
+            test_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(len(test_command), 7)
+        self.assertNotIn("--bus-name=com.steampowered.Appdefault", test_command)
+        self.assertEqual(self.env["PROTON_VERB"], "waitforexitandrun")
+        self.assertEqual(mock_popen.call_count, 5)
+        self.assertEqual(mock_sleep.call_count, 5)
+
+    def test_build_command_nsenter_no_matching_container(self):
+        """Test UMU_CONTAINER_NSENTER falls back cleanly after retries when no bus matches."""
+        shim_path, _ = self._setup_nsenter_build_env("umu-1284210")
+        mock_runtime = umu_runtime.UmuRuntime(
+            "sniper",
+            "steamrt3",
+            "1628350",
+            "x86_64",
+            self.test_local_share.resolve(),
+        )
+        mock_proc = self._mock_popen_list(b"--bus-name=com.steampowered.App999999\n")
+
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch("umu.umu_run.Popen", return_value=mock_proc) as mock_popen,
+            patch("umu.umu_run.time.sleep") as mock_sleep,
+        ):
+            test_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(len(test_command), 7)
+        entry_point, verb1, sep, shim, proton, verb2, exe = test_command
+        self.assertTrue(entry_point)
+        self.assertEqual(verb1, "--verb=waitforexitandrun")
+        self.assertEqual(sep, "--")
+        self.assertEqual(shim, str(shim_path))
+        self.assertEqual(proton, str(Path(self.env["PROTONPATH"], "proton")))
+        self.assertEqual(verb2, "waitforexitandrun")
+        self.assertEqual(exe, self.env["EXE"])
+        self.assertEqual(self.env["PROTON_VERB"], "waitforexitandrun")
+        self.assertEqual(mock_popen.call_count, 5)
+        self.assertEqual(mock_sleep.call_count, 5)
+
+    def test_build_command_nsenter_retry_then_numeric_appid(self):
+        """Test UMU_CONTAINER_NSENTER succeeds on retry when numeric AppID bus appears."""
+        shim_path, launch_client = self._setup_nsenter_build_env("umu-1284210")
+        mock_runtime = umu_runtime.UmuRuntime(
+            "sniper", "steamrt3", "1628350", "x86_64", self.test_local_share.resolve()
+        )
+        empty_proc = self._mock_popen_list(b"")
+        ready_proc = self._mock_popen_list(b"--bus-name=com.steampowered.App1284210\n")
+
+        with (
+            patch("umu.umu_runtime.CompatLayer.required_runtime", mock_runtime),
+            patch(
+                "umu.umu_run.Popen", side_effect=[empty_proc, ready_proc]
+            ) as mock_popen,
+            patch("umu.umu_run.time.sleep") as mock_sleep,
+        ):
+            test_command = umu_run.build_command(
+                self.env,
+                umu_runtime.CompatLayer(Path(self.env["PROTONPATH"]), shim_path),
+            )
+
+        self.assertEqual(
+            test_command,
+            (
+                str(launch_client),
+                "--bus-name=com.steampowered.App1284210",
+                "--",
+                str(Path(self.env["PROTONPATH"], "proton")),
+                "runinprefix",
+                self.env["EXE"],
+            ),
+        )
+        self.assertEqual(self.env["PROTON_VERB"], "runinprefix")
+        self.assertEqual(mock_popen.call_count, 2)
+        mock_sleep.assert_called_once_with(1)
+
+    def test_get_nsenter_bus_names(self):
+        """Test _get_nsenter_bus_names candidate priority and filtering."""
+        self.assertEqual(
+            umu_run._get_nsenter_bus_names(
+                {
+                    "STEAM_COMPAT_APP_ID": "deadbeef",
+                    "UMU_ID": "umu-1284210",
+                }
+            ),
+            ["com.steampowered.Appdeadbeef", "com.steampowered.App1284210"],
+        )
+        self.assertEqual(
+            umu_run._get_nsenter_bus_names(
+                {
+                    "STEAM_COMPAT_APP_ID": "deadbeef",
+                    "UMU_ID": "umu-0",
+                }
+            ),
+            ["com.steampowered.Appdeadbeef"],
+        )
+        self.assertEqual(
+            umu_run._get_nsenter_bus_names(
+                {
+                    "STEAM_COMPAT_APP_ID": "deadbeef",
+                    "UMU_ID": "umu-000",
+                }
+            ),
+            ["com.steampowered.Appdeadbeef"],
+        )
+        self.assertEqual(
+            umu_run._get_nsenter_bus_names(
+                {
+                    "STEAM_COMPAT_APP_ID": "deadbeef",
+                    "GAMEID": "1284210",
+                }
+            ),
+            ["com.steampowered.Appdeadbeef"],
+        )
+        self.assertEqual(
+            umu_run._get_nsenter_bus_names(
+                {
+                    "STEAM_COMPAT_APP_ID": "deadbeef",
+                    "SteamAppId": "1284210",
+                }
+            ),
+            ["com.steampowered.Appdeadbeef", "com.steampowered.App1284210"],
+        )
+        self.assertEqual(
+            umu_run._get_nsenter_bus_names(
+                {
+                    "STEAM_COMPAT_APP_ID": "1284210",
+                    "UMU_ID": "umu-1284210",
+                }
+            ),
+            ["com.steampowered.App1284210"],
+        )
+
     def test_set_env_opts(self):
         """Test set_env.
 
