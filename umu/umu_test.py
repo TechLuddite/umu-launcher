@@ -2028,6 +2028,338 @@ class TestGameLauncher(unittest.TestCase):
             umu_run.run_command(())
             umu_run.run_command(None)
 
+    def test_run_command_cli_exe_other_cwd(self):
+        """Test run_command uses executable parent dir when run from another CWD."""
+        libc = umu_util.get_libc()
+        if not libc:
+            return
+
+        with TemporaryDirectory() as tmp:
+            game_dir = Path(tmp, "My-Game")
+            launch_dir = Path(tmp, "elsewhere")
+            game_dir.mkdir()
+            launch_dir.mkdir()
+            game_exe = game_dir / "game.exe"
+            game_exe.touch()
+
+            self.env["WINEPREFIX"] = str(self.test_winepfx)
+            self.env["PROTONPATH"] = str(self.test_proton_dir)
+            self.env["GAMEID"] = "umu-default"
+            os.environ["RUNTIMEPATH"] = self.test_runtime_default[1]
+            os.environ.pop("STEAM_COMPAT_INSTALL_PATH", None)
+
+            with (
+                patch.object(Path, "cwd", return_value=launch_dir),
+                patch.object(umu_run, "Popen") as mock_popen,
+            ):
+                umu_run.set_env(self.env, (str(game_exe), []))
+                for key, val in self.env.items():
+                    os.environ[key] = val
+
+                mock_proc = MagicMock()
+                mock_proc.__enter__.return_value = mock_proc
+                mock_proc.wait.return_value = 0
+                mock_proc.pid = 1234
+                mock_popen.return_value = mock_proc
+
+                result = umu_run.run_command(("proton", str(game_exe)))
+
+                self.assertEqual(result, 0)
+                mock_popen.assert_called_once()
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["cwd"],
+                    game_dir,
+                    "Expected cwd to be the executable's parent directory",
+                )
+
+    def test_run_command_cli_exe_symlink(self):
+        """Test run_command preserves symlink parent directory as cwd."""
+        libc = umu_util.get_libc()
+        if not libc:
+            return
+
+        with TemporaryDirectory() as tmp:
+            real_dir = Path(tmp, "real-game")
+            link_dir = Path(tmp, "link-game")
+            launch_dir = Path(tmp, "elsewhere")
+            real_dir.mkdir()
+            link_dir.mkdir()
+            launch_dir.mkdir()
+            real_exe = real_dir / "game.exe"
+            real_exe.touch()
+            link_exe = link_dir / "game.exe"
+            link_exe.symlink_to(real_exe)
+
+            self.env["WINEPREFIX"] = str(self.test_winepfx)
+            self.env["PROTONPATH"] = str(self.test_proton_dir)
+            self.env["GAMEID"] = "umu-default"
+            os.environ["RUNTIMEPATH"] = self.test_runtime_default[1]
+            os.environ.pop("STEAM_COMPAT_INSTALL_PATH", None)
+
+            with (
+                patch.object(Path, "cwd", return_value=launch_dir),
+                patch.object(umu_run, "Popen") as mock_popen,
+            ):
+                umu_run.set_env(self.env, (str(link_exe), []))
+                for key, val in self.env.items():
+                    os.environ[key] = val
+
+                mock_proc = MagicMock()
+                mock_proc.__enter__.return_value = mock_proc
+                mock_proc.wait.return_value = 0
+                mock_proc.pid = 1234
+                mock_popen.return_value = mock_proc
+
+                result = umu_run.run_command(("proton", str(link_exe)))
+
+                self.assertEqual(result, 0)
+                self.assertEqual(
+                    self.env["STEAM_COMPAT_INSTALL_PATH"],
+                    str(link_dir),
+                )
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["cwd"],
+                    link_dir,
+                    "Expected cwd to preserve symlink parent directory",
+                )
+
+    def test_run_command_config_toml_exe(self):
+        """Test run_command uses executable parent dir in --config mode."""
+        libc = umu_util.get_libc()
+        if not libc:
+            return
+
+        with TemporaryDirectory() as tmp:
+            game_dir = Path(tmp, "Config-Game")
+            launch_dir = Path(tmp, "elsewhere")
+            game_dir.mkdir()
+            launch_dir.mkdir()
+            game_exe = game_dir / "game.exe"
+            game_exe.touch()
+
+            self.env["WINEPREFIX"] = str(self.test_winepfx)
+            self.env["PROTONPATH"] = str(self.test_proton_dir)
+            self.env["GAMEID"] = "umu-default"
+            self.env["EXE"] = str(game_exe)
+            os.environ["RUNTIMEPATH"] = self.test_runtime_default[1]
+            os.environ.pop("STEAM_COMPAT_INSTALL_PATH", None)
+
+            with (
+                patch.object(Path, "cwd", return_value=launch_dir),
+                patch.object(umu_run, "Popen") as mock_popen,
+            ):
+                umu_run.set_env(self.env, Namespace(config="game.toml"))
+                for key, val in self.env.items():
+                    os.environ[key] = val
+
+                mock_proc = MagicMock()
+                mock_proc.__enter__.return_value = mock_proc
+                mock_proc.wait.return_value = 0
+                mock_proc.pid = 1234
+                mock_popen.return_value = mock_proc
+
+                result = umu_run.run_command(("proton", self.env["EXE"]))
+
+                self.assertEqual(result, 0)
+                self.assertEqual(self.env["EXE"], str(game_exe))
+                self.assertEqual(
+                    self.env["STEAM_COMPAT_INSTALL_PATH"],
+                    str(game_dir),
+                )
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["cwd"],
+                    game_dir,
+                    "Expected cwd to be the config executable's parent directory",
+                )
+
+            # Relative exe in --config mode should also resolve to absolute EXE and cwd
+            rel_env = dict(self.env)
+            rel_env["WINEPREFIX"] = str(self.test_winepfx)
+            rel_env["PROTONPATH"] = str(self.test_proton_dir)
+            rel_env["GAMEID"] = "umu-default"
+            rel_env["EXE"] = self.test_exe
+            os.environ.pop("STEAM_COMPAT_INSTALL_PATH", None)
+            expected_rel_exe = Path(self.test_exe).expanduser().absolute()
+
+            with patch.object(umu_run, "Popen") as mock_popen:
+                umu_run.set_env(rel_env, Namespace(config="game.toml"))
+                for key, val in rel_env.items():
+                    os.environ[key] = val
+
+                mock_proc = MagicMock()
+                mock_proc.__enter__.return_value = mock_proc
+                mock_proc.wait.return_value = 0
+                mock_proc.pid = 1234
+                mock_popen.return_value = mock_proc
+
+                result = umu_run.run_command(("proton", rel_env["EXE"]))
+
+                self.assertEqual(result, 0)
+                self.assertEqual(rel_env["EXE"], str(expected_rel_exe))
+                self.assertEqual(
+                    rel_env["STEAM_COMPAT_INSTALL_PATH"],
+                    str(expected_rel_exe.parent),
+                )
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["cwd"],
+                    expected_rel_exe.parent,
+                    "Expected cwd to be the resolved parent dir of a relative config exe",
+                )
+
+    def test_run_command_steam_compat_install_path_precedence(self):
+        """Test explicit STEAM_COMPAT_INSTALL_PATH takes precedence over exe.parent."""
+        libc = umu_util.get_libc()
+        if not libc:
+            return
+
+        with TemporaryDirectory() as tmp:
+            game_root = Path(tmp, "My-Game")
+            bin_dir = game_root / "bin" / "x64"
+            launch_dir = Path(tmp, "elsewhere")
+            bin_dir.mkdir(parents=True)
+            launch_dir.mkdir()
+            game_exe = bin_dir / "game.exe"
+            game_exe.touch()
+
+            os.environ["RUNTIMEPATH"] = self.test_runtime_default[1]
+
+            for args in ((str(game_exe), []), Namespace(config="game.toml")):
+                env = dict(self.env)
+                env["WINEPREFIX"] = str(self.test_winepfx)
+                env["PROTONPATH"] = str(self.test_proton_dir)
+                env["GAMEID"] = "umu-default"
+                env["EXE"] = str(game_exe)
+                os.environ["STEAM_COMPAT_INSTALL_PATH"] = str(game_root)
+
+                with (
+                    patch.object(Path, "cwd", return_value=launch_dir),
+                    patch.object(umu_run, "Popen") as mock_popen,
+                ):
+                    umu_run.set_env(env, args)
+                    for key, val in env.items():
+                        os.environ[key] = val
+
+                    mock_proc = MagicMock()
+                    mock_proc.__enter__.return_value = mock_proc
+                    mock_proc.wait.return_value = 0
+                    mock_proc.pid = 1234
+                    mock_popen.return_value = mock_proc
+
+                    result = umu_run.run_command(("proton", env["EXE"]))
+
+                    self.assertEqual(result, 0)
+                    self.assertEqual(
+                        env["STEAM_COMPAT_INSTALL_PATH"],
+                        str(game_root),
+                    )
+                    self.assertEqual(
+                        mock_popen.call_args.kwargs["cwd"],
+                        game_root,
+                        "Expected explicit STEAM_COMPAT_INSTALL_PATH to take precedence",
+                    )
+
+            # Nonexistent STEAM_COMPAT_INSTALL_PATH should fall back to exe.parent
+            os.environ["STEAM_COMPAT_INSTALL_PATH"] = str(Path(tmp, "missing-dir"))
+            os.environ["EXE"] = str(game_exe)
+            with (
+                patch.object(Path, "cwd", return_value=launch_dir),
+                patch.object(umu_run, "Popen") as mock_popen,
+            ):
+                mock_proc = MagicMock()
+                mock_proc.__enter__.return_value = mock_proc
+                mock_proc.wait.return_value = 0
+                mock_proc.pid = 1234
+                mock_popen.return_value = mock_proc
+
+                result = umu_run.run_command(("proton", str(game_exe)))
+
+                self.assertEqual(result, 0)
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["cwd"],
+                    bin_dir,
+                    "Expected fallback to exe.parent when STEAM_COMPAT_INSTALL_PATH is missing",
+                )
+
+    def test_run_command_winetricks_cwd(self):
+        """Test run_command preserves winetricks working directory behavior."""
+        libc = umu_util.get_libc()
+        if not libc:
+            return
+
+        with TemporaryDirectory() as tmp:
+            proton_dir = Path(tmp, "GE-Proton")
+            other_dir = Path(tmp, "other")
+            (proton_dir / "protonfixes").mkdir(parents=True)
+            other_dir.mkdir()
+            wt = proton_dir / "protonfixes" / "winetricks"
+            wt.touch()
+
+            os.environ["PROTONPATH"] = str(proton_dir)
+            os.environ["EXE"] = str(wt)
+            os.environ["STEAM_COMPAT_INSTALL_PATH"] = str(other_dir)
+
+            with patch.object(umu_run, "Popen") as mock_popen:
+                mock_proc = MagicMock()
+                mock_proc.__enter__.return_value = mock_proc
+                mock_proc.wait.return_value = 0
+                mock_proc.pid = 1234
+                mock_popen.return_value = mock_proc
+
+                result = umu_run.run_command(("proton", str(wt), "-q", "vcrun2022"))
+
+                self.assertEqual(result, 0)
+                self.assertEqual(
+                    mock_popen.call_args.kwargs["cwd"],
+                    f"{proton_dir}/protonfixes",
+                    "Expected winetricks cwd to remain $PROTONPATH/protonfixes",
+                )
+
+    def test_run_command_builtin_and_nonexistent_fallback(self):
+        """Test run_command falls back to Path.cwd() for builtins and missing paths."""
+        libc = umu_util.get_libc()
+        if not libc:
+            return
+
+        with TemporaryDirectory() as tmp:
+            launch_dir = Path(tmp, "launch-dir")
+            launch_dir.mkdir()
+            os.environ["RUNTIMEPATH"] = self.test_runtime_default[1]
+
+            for cmd in (
+                "winecfg",
+                "regedit",
+                "",
+                str(Path(tmp, "does-not-exist", "game.exe")),
+            ):
+                env = dict(self.env)
+                env["WINEPREFIX"] = str(self.test_winepfx)
+                env["PROTONPATH"] = str(self.test_proton_dir)
+                env["GAMEID"] = "umu-default"
+                os.environ.pop("STEAM_COMPAT_INSTALL_PATH", None)
+
+                with (
+                    patch.object(Path, "cwd", return_value=launch_dir),
+                    patch.object(umu_run, "Popen") as mock_popen,
+                ):
+                    umu_run.set_env(env, (cmd, []))
+                    for key, val in env.items():
+                        os.environ[key] = val
+
+                    mock_proc = MagicMock()
+                    mock_proc.__enter__.return_value = mock_proc
+                    mock_proc.wait.return_value = 0
+                    mock_proc.pid = 1234
+                    mock_popen.return_value = mock_proc
+
+                    result = umu_run.run_command(("proton", env["EXE"]))
+
+                    self.assertEqual(result, 0)
+                    self.assertEqual(
+                        mock_popen.call_args.kwargs["cwd"],
+                        launch_dir,
+                        f"Expected Path.cwd() fallback for cmd={cmd!r}",
+                    )
+
     def test_get_libc(self):
         """Test get_libc."""
         self.assertIsInstance(umu_util.get_libc(), str, "Value is not a string")

@@ -265,9 +265,10 @@ def set_env(
             log.warning("Executable not found: %s", env["EXE"])
         env["STORE"] = os.environ.get("STORE", "")
     else:  # Configuration file usage
-        exe: Path = Path(env["EXE"]).expanduser()
+        exe: Path = Path(env["EXE"]).expanduser().absolute()
         env["EXE"] = str(exe)
-        env["STEAM_COMPAT_INSTALL_PATH"] = str(exe.parent)
+        if not env["STEAM_COMPAT_INSTALL_PATH"]:
+            env["STEAM_COMPAT_INSTALL_PATH"] = str(exe.parent)
         env["STORE"] = env.get("STORE", "")
 
     # UMU_ID
@@ -724,9 +725,23 @@ def run_command(command: tuple[Path | str, ...]) -> int:
         err: str = f"Command list is empty or None: {command}"
         raise ValueError(err)
 
+    exe_env: str = os.environ.get("EXE", "")
+    install_path_env: str = os.environ.get("STEAM_COMPAT_INSTALL_PATH", "")
+
     # For winetricks, change directory to $PROTONPATH/protonfixes
-    if os.environ.get("EXE", "").endswith("winetricks"):
+    if exe_env.endswith("winetricks"):
         cwd = f"{os.environ['PROTONPATH']}/protonfixes"
+    elif (
+        install_path_env
+        and (install_path := Path(install_path_env).expanduser().absolute()).is_dir()
+    ):
+        cwd = install_path
+    elif (
+        exe_env
+        and (exe_path := Path(exe_env).expanduser().absolute()).is_file()
+        and exe_path.parent.is_dir()
+    ):
+        cwd = exe_path.parent
     else:
         cwd = Path.cwd()
 
