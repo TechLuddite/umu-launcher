@@ -85,6 +85,7 @@ def get_umu_proton(env: dict[str, str], session_pools: SessionPools) -> dict[str
     patch: bytes = b""
 
     STEAM_COMPAT.mkdir(exist_ok=True, parents=True)
+    UMU_COMPAT.mkdir(exist_ok=True, parents=True)
     UMU_CACHE.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -471,6 +472,52 @@ def _fetch_proton(
     return env
 
 
+def _read_compat_tool_builds(buildid: Path) -> set[str] | None:
+    """Read installed tool identifiers from a compatibilitytool.vdf file.
+
+    Returns a non-empty set of tool identifiers (internal names and display
+    names) when the file is readable and valid VDF, or None if it is missing,
+    unreadable, empty, or malformed.
+    """
+    try:
+        with buildid.open(encoding="utf-8") as file:
+            data = vdf.load(file)
+    except (OSError, UnicodeDecodeError, SyntaxError, TypeError, ValueError):
+        return None
+
+    if not isinstance(data, dict):
+        return None
+
+    compat_root = data.get("compatibilitytools")
+    if not isinstance(compat_root, dict):
+        return None
+
+    compat_tools = compat_root.get("compat_tools")
+    if not isinstance(compat_tools, dict) or not compat_tools:
+        return None
+
+    builds: set[str] = set()
+    for internal_name, entry in compat_tools.items():
+        if not isinstance(internal_name, str) or not internal_name.strip():
+            continue
+        if not isinstance(entry, dict):
+            continue
+        builds.add(internal_name.strip())
+        display_name = entry.get("display_name")
+        if isinstance(display_name, str) and display_name.strip():
+            builds.add(display_name.strip())
+
+    return builds or None
+
+
+def _is_latest_build_installed(proton_dir: Path, build: str) -> bool:
+    """Report whether proton_dir contains a valid installation matching build."""
+    if not proton_dir.is_dir():
+        return False
+    installed = _read_compat_tool_builds(proton_dir.joinpath("compatibilitytool.vdf"))
+    return installed is not None and build in installed
+
+
 def _get_from_compat(
     env: dict[str, str], compats: tuple[Path, Path]
 ) -> dict[str, str] | None:
@@ -480,26 +527,48 @@ def _get_from_compat(
     from a digest mismatch, request failure or unreachable network, the latest
     existing Proton build of that same version will be used
     """
-    version: str = os.environ.get("PROTONPATH", ProtonVersion.UMUProton.value)
+    version: str = os.environ.get("PROTONPATH") or ProtonVersion.UMUProton.value
+    latest_fallbacks: dict[str, str] = {
+        ProtonVersion.UMULatest.value: ProtonVersion.UMUProton.value,
+        ProtonVersion.GELatest.value: ProtonVersion.GEProton.value,
+    }
+    versions: tuple[str, ...] = (
+        (version, latest_fallbacks[version])
+        if version in latest_fallbacks
+        else (version,)
+    )
+    latest_codenames: set[str] = set(latest_fallbacks)
 
-    for compat in compats:
-        try:
-            latest: Path = max(
-                filter(
-                    lambda proton: proton.name.startswith(version), compat.glob("*")
-                ),
-                key=lambda proton: [
-                    int(text) if text.isdigit() else text.lower()
-                    for text in resplit(r"(\d+)", proton.name)
-                ],
+    for candidate_version in versions:
+        for compat in compats:
+            candidates = (
+                proton
+                for proton in compat.glob("*")
+                if proton.is_dir()
+                and proton.name.startswith(candidate_version)
+                and (
+                    proton.name not in latest_codenames
+                    or _read_compat_tool_builds(
+                        proton.joinpath("compatibilitytool.vdf")
+                    )
+                    is not None
+                )
             )
-            log.info("%s found in '%s'", latest.name, compat)
-            log.info("Using %s", latest.name)
-            os.environ["PROTONPATH"] = str(latest)
-            env["PROTONPATH"] = os.environ["PROTONPATH"]
-            return env
-        except ValueError:
-            continue
+            try:
+                latest: Path = max(
+                    candidates,
+                    key=lambda proton: [
+                        int(text) if text.isdigit() else text.lower()
+                        for text in resplit(r"(\d+)", proton.name)
+                    ],
+                )
+                log.info("%s found in '%s'", latest.name, compat)
+                log.info("Using %s", latest.name)
+                os.environ["PROTONPATH"] = str(latest)
+                env["PROTONPATH"] = os.environ["PROTONPATH"]
+                return env
+            except ValueError:
+                continue
 
     return None
 
@@ -539,9 +608,12 @@ def _get_latest(
     tarball = assets[1][0]
     # remove any combination of .abc.xy suffix (realistically .tar.gz|xz)
     proton = ".".join(tarball.split(".")[:-2])
-    latest_candidates = {
+    latest_codenames: set[str] = {
         ProtonVersion.GELatest.value,
         ProtonVersion.UMULatest.value,
+    }
+    latest_candidates = {
+        *latest_codenames,
         ProtonVersion.UMUScout.value,
     }
 
@@ -549,7 +621,13 @@ def _get_latest(
         version = os.environ["PROTONPATH"]
 
     # Return if the latest Proton is already installed
-    if steam_compat.joinpath(proton).is_dir():
+    if version in latest_codenames:
+        if _is_latest_build_installed(umu_compat.joinpath(version), proton):
+            log.info("%s is up to date", version)
+            os.environ["PROTONPATH"] = str(umu_compat.joinpath(version))
+            env["PROTONPATH"] = os.environ["PROTONPATH"]
+            return env
+    elif version not in latest_candidates and steam_compat.joinpath(proton).is_dir():
         log.info("%s is up to date", version)
         os.environ["PROTONPATH"] = str(steam_compat.joinpath(proton))
         env["PROTONPATH"] = os.environ["PROTONPATH"]
@@ -560,9 +638,13 @@ def _get_latest(
         log.debug("Acquiring file lock '%s'...", lock)
         with unix_flock(lock):
             # Once acquiring the lock check if Proton hasn't been installed
-            if steam_compat.joinpath(proton).is_dir():
-                raise FileExistsError
-            if version != "umu-scout" and umu_compat.joinpath(version).is_dir():
+            if version in latest_codenames:
+                if _is_latest_build_installed(umu_compat.joinpath(version), proton):
+                    raise FileExistsError
+            elif (
+                version not in latest_candidates
+                and steam_compat.joinpath(proton).is_dir()
+            ):
                 raise FileExistsError
             # Download the archive to a temporary directory
             _fetch_proton(env, session_caches, assets, session_pools)
@@ -636,12 +718,16 @@ def _install_proton(
     folder = cache.joinpath(name)
     if os.environ.get("PROTONPATH") in latest_candidates:
         log.info("%s -> %s", folder, umu_compat)
+        umu_compat.mkdir(parents=True, exist_ok=True)
         target = umu_compat / os.environ["PROTONPATH"]
-        if target.exists():
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+        elif target.is_dir():
             rmtree(target)
         move(folder, target)
     else:
         log.info("%s -> %s", folder, steam_compat)
+        steam_compat.mkdir(parents=True, exist_ok=True)
         move(folder, steam_compat)
 
 
@@ -689,26 +775,44 @@ def _get_delta(
     log.debug("Acquiring lock '%s'", lock)
     with unix_flock(lock):
         tarball, _ = assets[1]
-        build: str = tarball.removesuffix(".tar.gz")
-        buildid: Path = umu_compat.joinpath(version, "compatibilitytool.vdf")
+        build: str = tarball.removesuffix(".tar.gz").removesuffix(".tar.xz")
+        buildid: Path = proton.joinpath("compatibilitytool.vdf")
         log.debug("Acquired lock '%s'", lock)
 
-        # Check if we're up to date by doing a simple file check
+        if not proton.exists() and not proton.is_symlink():
+            log.debug("'%s' is not installed yet, skipping delta update", proton)
+            return None
+
+        if proton.is_symlink() and not proton.exists():
+            log.warning(
+                "'%s' is a broken symlink, falling back to full install of %s",
+                proton,
+                version,
+            )
+            return None
+
+        # Check if we're up to date by reading compatibilitytool.vdf
         # Avoids the cost of creating threads and memory-mapped IO
-        try:
-            with buildid.open(encoding="utf-8") as file:
-                # Ignore. Upstream issue in mypy and this operation is safe
-                # See https://github.com/python/mypy/issues/12682
-                is_updated: bool = any(filter(lambda line: build in line, file))  # type: ignore
-                if is_updated:
-                    log.info("%s is up to date", version)
-                    os.environ["PROTONPATH"] = str(umu_compat.joinpath(version))
-                    env["PROTONPATH"] = os.environ["PROTONPATH"]
-                    return env
-        except (UnicodeDecodeError, FileNotFoundError):
-            # Case when the VDF file DNE/or has non-utf-8 chars
-            log.error(
-                "Failed opening file '%s', unable to determine latest build", buildid
+        installed_builds = _read_compat_tool_builds(buildid)
+        if installed_builds is None:
+            log.warning(
+                "'%s' is missing or invalid, falling back to full install of %s",
+                buildid,
+                version,
+            )
+            return None
+
+        if build in installed_builds:
+            log.info("%s is up to date", version)
+            os.environ["PROTONPATH"] = str(proton)
+            env["PROTONPATH"] = os.environ["PROTONPATH"]
+            return env
+
+        if proton.is_symlink():
+            log.warning(
+                "'%s' is a symlink, falling back to full install of %s",
+                proton,
+                version,
             )
             return None
 

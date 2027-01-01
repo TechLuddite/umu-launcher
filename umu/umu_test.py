@@ -1225,7 +1225,16 @@ class TestGameLauncher(unittest.TestCase):
         # Change the value here, to simulate a latest update scenario
         self.test_umu_compat.joinpath(
             os.environ["PROTONPATH"], "compatibilitytool.vdf"
-        ).write_text("bar")
+        ).write_text(
+            vdf.dumps(
+                {
+                    "compatibilitytools": {
+                        "compat_tools": {"bar": {"display_name": "bar"}}
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
 
         with (
             patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
@@ -1275,7 +1284,16 @@ class TestGameLauncher(unittest.TestCase):
         # Change the value here, to simulate a latest update scenario
         self.test_umu_compat.joinpath(
             os.environ["PROTONPATH"], "compatibilitytool.vdf"
-        ).write_text("bar")
+        ).write_text(
+            vdf.dumps(
+                {
+                    "compatibilitytools": {
+                        "compat_tools": {"bar": {"display_name": "bar"}}
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
 
         with patch.object(umu_proton, "unix_flock", return_value=mock_ctx):
             result = umu_proton._get_delta(
@@ -1320,7 +1338,16 @@ class TestGameLauncher(unittest.TestCase):
 
         self.test_umu_compat.joinpath(
             os.environ["PROTONPATH"], "compatibilitytool.vdf"
-        ).write_text("foo")
+        ).write_text(
+            vdf.dumps(
+                {
+                    "compatibilitytools": {
+                        "compat_tools": {"foo": {"display_name": "foo"}}
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
 
         with patch.object(umu_proton, "unix_flock", return_value=mock_ctx):
             result = umu_proton._get_delta(
@@ -2556,6 +2583,430 @@ class TestGameLauncher(unittest.TestCase):
 
         latest.rmdir()
         Path(f"{latest}.sha512sum").unlink()
+
+    def _make_mock_proton_tarball(self, build_name: str, dest: Path) -> Path:
+        """Create a mock Proton .tar.gz.parts archive with valid compatibilitytool.vdf."""
+        stage_dir = self.test_cache.joinpath(f"stage_{build_name}")
+        build_dir = stage_dir.joinpath(build_name)
+        build_dir.mkdir(parents=True, exist_ok=True)
+        build_dir.joinpath("proton").touch()
+        build_dir.joinpath("compatibilitytool.vdf").write_text(
+            vdf.dumps(
+                {
+                    "compatibilitytools": {
+                        "compat_tools": {
+                            build_name: {
+                                "install_path": ".",
+                                "display_name": build_name,
+                                "from_oslist": "windows",
+                                "to_oslist": "linux",
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        parts_archive = dest.joinpath(f"{build_name}.tar.gz.parts")
+        with tarfile.open(parts_archive.as_posix(), "w:gz") as tar:
+            tar.add(build_dir.as_posix(), arcname=build_name)
+        rmtree(stage_dir)
+        return parts_archive
+
+    def test_umu_latest_missing_vdf_recovers(self):
+        """Test UMU-Latest recovery when directory exists without compatibilitytool.vdf."""
+        build_name = "UMU-Proton-10.0-4"
+        assets = ((f"{build_name}.sha512sum", ""), (f"{build_name}.tar.gz", ""))
+        os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+
+        umu_latest = self.test_umu_compat.joinpath("UMU-Latest")
+        umu_latest.mkdir(parents=True, exist_ok=True)
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=None)
+        mock_ctx.__exit__ = MagicMock(return_value=None)
+
+        patch_bytes = b""
+        if find_spec("cbor2") is not None and find_spec("umu_delta") is not None:
+            from cbor2 import dumps
+
+            patch_bytes = dumps({"public_key": ["foo", "bar"], "contents": []})
+
+        def fake_fetch(env, session_caches, _assets, _session_pools):
+            tmpfs, _ = session_caches
+            self._make_mock_proton_tarball(build_name, tmpfs)
+            return env
+
+        with (
+            patch.object(umu_proton, "UMU_COMPAT", self.test_umu_compat),
+            patch.object(umu_proton, "STEAM_COMPAT", self.test_compat),
+            patch.object(umu_proton, "UMU_CACHE", self.test_cache_home),
+            patch.object(umu_proton, "get_tempdir", return_value=self.test_cache),
+            patch.object(umu_proton, "_fetch_releases", return_value=assets),
+            patch.object(umu_proton, "_fetch_patch", return_value=patch_bytes),
+            patch.object(
+                umu_proton, "_fetch_proton", side_effect=fake_fetch
+            ) as mock_fetch,
+            patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
+            patch.object(umu_proton.log, "error") as mock_log_error,
+        ):
+            result = umu_proton.get_umu_proton(self.env, self.test_session_pools)
+
+        self.assertIs(result, self.env, "Expected get_umu_proton to recover")
+        self.assertEqual(
+            self.env["PROTONPATH"],
+            str(umu_latest),
+            "Expected PROTONPATH to point to UMU-Latest",
+        )
+        mock_fetch.assert_called_once()
+        vdf_path = umu_latest.joinpath("compatibilitytool.vdf")
+        self.assertTrue(vdf_path.is_file(), "Expected compatibilitytool.vdf to exist")
+        with vdf_path.open(encoding="utf-8") as fd:
+            parsed = vdf.load(fd)
+        self.assertIn(build_name, parsed["compatibilitytools"]["compat_tools"])
+        for call in mock_log_error.call_args_list:
+            self.assertNotIn("unable to determine latest build", str(call))
+
+    def test_umu_latest_dangling_symlink_recovers(self):
+        """Test UMU-Latest recovery when UMU-Latest is a dangling symlink."""
+        build_name = "UMU-Proton-10.0-4"
+        assets = ((f"{build_name}.sha512sum", ""), (f"{build_name}.tar.gz", ""))
+        os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+
+        umu_latest = self.test_umu_compat.joinpath("UMU-Latest")
+        umu_latest.symlink_to(self.test_umu_compat.joinpath("nonexistent-proton"))
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=None)
+        mock_ctx.__exit__ = MagicMock(return_value=None)
+
+        patch_bytes = b""
+        if find_spec("cbor2") is not None and find_spec("umu_delta") is not None:
+            from cbor2 import dumps
+
+            patch_bytes = dumps({"public_key": ["foo", "bar"], "contents": []})
+
+        def fake_fetch(env, session_caches, _assets, _session_pools):
+            tmpfs, _ = session_caches
+            self._make_mock_proton_tarball(build_name, tmpfs)
+            return env
+
+        with (
+            patch.object(umu_proton, "UMU_COMPAT", self.test_umu_compat),
+            patch.object(umu_proton, "STEAM_COMPAT", self.test_compat),
+            patch.object(umu_proton, "UMU_CACHE", self.test_cache_home),
+            patch.object(umu_proton, "get_tempdir", return_value=self.test_cache),
+            patch.object(umu_proton, "_fetch_releases", return_value=assets),
+            patch.object(umu_proton, "_fetch_patch", return_value=patch_bytes),
+            patch.object(
+                umu_proton, "_fetch_proton", side_effect=fake_fetch
+            ) as mock_fetch,
+            patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
+        ):
+            result = umu_proton.get_umu_proton(self.env, self.test_session_pools)
+
+        self.assertIs(result, self.env, "Expected get_umu_proton to recover")
+        self.assertEqual(self.env["PROTONPATH"], str(umu_latest))
+        self.assertTrue(umu_latest.is_dir(), "Expected UMU-Latest directory")
+        self.assertFalse(
+            umu_latest.is_symlink(), "Expected dangling symlink to be replaced"
+        )
+        self.assertTrue(umu_latest.joinpath("compatibilitytool.vdf").is_file())
+        mock_fetch.assert_called_once()
+
+    def test_umu_latest_symlink_to_broken_dir_preserves_target(self):
+        """Test UMU-Latest symlink to a broken dir is replaced without deleting target."""
+        build_name = "UMU-Proton-10.0-4"
+        assets = ((f"{build_name}.sha512sum", ""), (f"{build_name}.tar.gz", ""))
+        os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+
+        target_dir = self.test_compat.joinpath("UMU-Proton-9.0-4")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        marker = target_dir.joinpath("keep_me")
+        marker.touch()
+
+        umu_latest = self.test_umu_compat.joinpath("UMU-Latest")
+        umu_latest.symlink_to(target_dir.resolve())
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=None)
+        mock_ctx.__exit__ = MagicMock(return_value=None)
+
+        def fake_fetch(env, session_caches, _assets, _session_pools):
+            tmpfs, _ = session_caches
+            self._make_mock_proton_tarball(build_name, tmpfs)
+            return env
+
+        with (
+            patch.object(umu_proton, "UMU_COMPAT", self.test_umu_compat),
+            patch.object(umu_proton, "STEAM_COMPAT", self.test_compat),
+            patch.object(umu_proton, "UMU_CACHE", self.test_cache_home),
+            patch.object(umu_proton, "get_tempdir", return_value=self.test_cache),
+            patch.object(umu_proton, "_fetch_releases", return_value=assets),
+            patch.object(umu_proton, "_fetch_patch", return_value=b""),
+            patch.object(
+                umu_proton, "_fetch_proton", side_effect=fake_fetch
+            ) as mock_fetch,
+            patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
+        ):
+            result = umu_proton.get_umu_proton(self.env, self.test_session_pools)
+
+        self.assertIs(result, self.env)
+        self.assertTrue(umu_latest.is_dir())
+        self.assertFalse(umu_latest.is_symlink())
+        self.assertTrue(umu_latest.joinpath("compatibilitytool.vdf").is_file())
+        self.assertTrue(
+            marker.is_file(), "Expected symlink target directory to survive"
+        )
+        mock_fetch.assert_called_once()
+
+    def test_umu_latest_unreadable_vdf_recovers(self):
+        """Test UMU-Latest recovery when compatibilitytool.vdf cannot be read."""
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is still readable as root")
+
+        build_name = "UMU-Proton-10.0-4"
+        assets = ((f"{build_name}.sha512sum", ""), (f"{build_name}.tar.gz", ""))
+        os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+
+        umu_latest = self.test_umu_compat.joinpath("UMU-Latest")
+        umu_latest.mkdir(parents=True, exist_ok=True)
+        vdf_path = umu_latest.joinpath("compatibilitytool.vdf")
+        vdf_path.write_text("unreadable", encoding="utf-8")
+        vdf_path.chmod(0o000)
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=None)
+        mock_ctx.__exit__ = MagicMock(return_value=None)
+
+        def fake_fetch(env, session_caches, _assets, _session_pools):
+            tmpfs, _ = session_caches
+            self._make_mock_proton_tarball(build_name, tmpfs)
+            return env
+
+        try:
+            with (
+                patch.object(umu_proton, "UMU_COMPAT", self.test_umu_compat),
+                patch.object(umu_proton, "STEAM_COMPAT", self.test_compat),
+                patch.object(umu_proton, "UMU_CACHE", self.test_cache_home),
+                patch.object(umu_proton, "get_tempdir", return_value=self.test_cache),
+                patch.object(umu_proton, "_fetch_releases", return_value=assets),
+                patch.object(umu_proton, "_fetch_patch", return_value=b""),
+                patch.object(
+                    umu_proton, "_fetch_proton", side_effect=fake_fetch
+                ) as mock_fetch,
+                patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
+            ):
+                result = umu_proton.get_umu_proton(self.env, self.test_session_pools)
+        finally:
+            if vdf_path.exists():
+                vdf_path.chmod(0o644)
+
+        self.assertIs(result, self.env)
+        self.assertEqual(self.env["PROTONPATH"], str(umu_latest))
+        mock_fetch.assert_called_once()
+        with vdf_path.open(encoding="utf-8") as fd:
+            parsed = vdf.load(fd)
+        self.assertIn(build_name, parsed["compatibilitytools"]["compat_tools"])
+
+    def test_umu_latest_corrupt_or_empty_vdf_recovers(self):
+        """Test UMU-Latest recovery when compatibilitytool.vdf is empty or corrupt."""
+        build_name = "UMU-Proton-10.0-4"
+        assets = ((f"{build_name}.sha512sum", ""), (f"{build_name}.tar.gz", ""))
+
+        patch_bytes = b""
+        if find_spec("cbor2") is not None and find_spec("umu_delta") is not None:
+            from cbor2 import dumps
+
+            patch_bytes = dumps({"public_key": ["foo", "bar"], "contents": []})
+
+        cases: list[tuple[str, bytes]] = [
+            ("empty", b""),
+            ("whitespace", b"   \n\t\n"),
+            ("invalid_vdf_syntax", b'"compatibilitytools"\n{\n  "compat_tools"\n{\n'),
+            ("non_utf8", b"\xff\xfe\x00\x80"),
+            (
+                "missing_compat_tools",
+                b'"compatibilitytools"\n{\n}\n',
+            ),
+            (
+                "empty_compat_tools",
+                b'"compatibilitytools"\n{\n  "compat_tools"\n  {\n  }\n}\n',
+            ),
+        ]
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=None)
+        mock_ctx.__exit__ = MagicMock(return_value=None)
+
+        for case_name, content in cases:
+            with self.subTest(case=case_name):
+                os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+                self.env["PROTONPATH"] = ""
+
+                umu_latest = self.test_umu_compat.joinpath("UMU-Latest")
+                if umu_latest.is_symlink() or umu_latest.is_file():
+                    umu_latest.unlink()
+                elif umu_latest.is_dir():
+                    rmtree(umu_latest)
+                umu_latest.mkdir(parents=True, exist_ok=True)
+                umu_latest.joinpath("compatibilitytool.vdf").write_bytes(content)
+
+                def fake_fetch(env, session_caches, _assets, _session_pools):
+                    tmpfs, _ = session_caches
+                    self._make_mock_proton_tarball(build_name, tmpfs)
+                    return env
+
+                with (
+                    patch.object(umu_proton, "UMU_COMPAT", self.test_umu_compat),
+                    patch.object(umu_proton, "STEAM_COMPAT", self.test_compat),
+                    patch.object(umu_proton, "UMU_CACHE", self.test_cache_home),
+                    patch.object(
+                        umu_proton, "get_tempdir", return_value=self.test_cache
+                    ),
+                    patch.object(umu_proton, "_fetch_releases", return_value=assets),
+                    patch.object(umu_proton, "_fetch_patch", return_value=patch_bytes),
+                    patch.object(
+                        umu_proton, "_fetch_proton", side_effect=fake_fetch
+                    ) as mock_fetch,
+                    patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
+                ):
+                    result = umu_proton.get_umu_proton(
+                        self.env, self.test_session_pools
+                    )
+
+                self.assertIs(result, self.env, f"Expected recovery for {case_name}")
+                self.assertEqual(self.env["PROTONPATH"], str(umu_latest))
+                mock_fetch.assert_called_once()
+                with umu_latest.joinpath("compatibilitytool.vdf").open(
+                    encoding="utf-8"
+                ) as fd:
+                    parsed = vdf.load(fd)
+                self.assertIn(build_name, parsed["compatibilitytools"]["compat_tools"])
+
+    def test_umu_latest_fresh_install_with_steam_compat_present(self):
+        """Test UMU-Latest installs cleanly even when Steam compat has the same build."""
+        build_name = "UMU-Proton-10.0-4"
+        assets = ((f"{build_name}.sha512sum", ""), (f"{build_name}.tar.gz", ""))
+        os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+
+        # Steam compat already has the same version, but UMU_COMPAT does not exist yet
+        self.test_compat.joinpath(build_name).mkdir(parents=True, exist_ok=True)
+        fresh_umu_compat = self.test_umu_compat.joinpath("nested_fresh_compat")
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=None)
+        mock_ctx.__exit__ = MagicMock(return_value=None)
+
+        patch_bytes = b""
+        if find_spec("cbor2") is not None and find_spec("umu_delta") is not None:
+            from cbor2 import dumps
+
+            patch_bytes = dumps({"public_key": ["foo", "bar"], "contents": []})
+
+        def fake_fetch(env, session_caches, _assets, _session_pools):
+            tmpfs, _ = session_caches
+            self._make_mock_proton_tarball(build_name, tmpfs)
+            return env
+
+        with (
+            patch.object(umu_proton, "UMU_COMPAT", fresh_umu_compat),
+            patch.object(umu_proton, "STEAM_COMPAT", self.test_compat),
+            patch.object(umu_proton, "UMU_CACHE", self.test_cache_home),
+            patch.object(umu_proton, "get_tempdir", return_value=self.test_cache),
+            patch.object(umu_proton, "_fetch_releases", return_value=assets),
+            patch.object(umu_proton, "_fetch_patch", return_value=patch_bytes),
+            patch.object(
+                umu_proton, "_fetch_proton", side_effect=fake_fetch
+            ) as mock_fetch,
+            patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
+            patch.object(umu_proton.log, "error") as mock_log_error,
+        ):
+            result = umu_proton.get_umu_proton(self.env, self.test_session_pools)
+
+        expected = fresh_umu_compat.joinpath("UMU-Latest")
+        self.assertIs(result, self.env)
+        self.assertEqual(self.env["PROTONPATH"], str(expected))
+        self.assertTrue(expected.joinpath("compatibilitytool.vdf").is_file())
+        mock_fetch.assert_called_once()
+        mock_log_error.assert_not_called()
+
+    def test_umu_latest_valid_vdf_fast_path(self):
+        """Test valid UMU-Latest/compatibilitytool.vdf preserves the fast path."""
+        build_name = "UMU-Proton-10.0-4"
+        assets = ((f"{build_name}.sha512sum", ""), (f"{build_name}.tar.gz", ""))
+
+        umu_latest = self.test_umu_compat.joinpath("UMU-Latest")
+        umu_latest.mkdir(parents=True, exist_ok=True)
+        umu_latest.joinpath("compatibilitytool.vdf").write_text(
+            vdf.dumps(
+                {
+                    "compatibilitytools": {
+                        "compat_tools": {
+                            build_name: {
+                                "install_path": ".",
+                                "display_name": build_name,
+                                "from_oslist": "windows",
+                                "to_oslist": "linux",
+                            }
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        mock_ctx = MagicMock()
+        mock_ctx.__enter__ = MagicMock(return_value=None)
+        mock_ctx.__exit__ = MagicMock(return_value=None)
+
+        patch_variants: list[tuple[str, bytes]] = [("no_delta", b"")]
+        if find_spec("cbor2") is not None and find_spec("umu_delta") is not None:
+            from cbor2 import dumps
+
+            patch_variants.append(("with_delta", dumps({"foo": "foo"})))
+
+        for variant_name, patch_bytes in patch_variants:
+            with self.subTest(variant=variant_name):
+                os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+                self.env["PROTONPATH"] = ""
+
+                with (
+                    patch.object(umu_proton, "UMU_COMPAT", self.test_umu_compat),
+                    patch.object(umu_proton, "STEAM_COMPAT", self.test_compat),
+                    patch.object(umu_proton, "UMU_CACHE", self.test_cache_home),
+                    patch.object(
+                        umu_proton, "get_tempdir", return_value=self.test_cache
+                    ),
+                    patch.object(umu_proton, "_fetch_releases", return_value=assets),
+                    patch.object(umu_proton, "_fetch_patch", return_value=patch_bytes),
+                    patch.object(umu_proton, "_fetch_proton") as mock_fetch,
+                    patch.object(umu_proton, "_install_proton") as mock_install,
+                    patch.object(umu_proton, "unix_flock", return_value=mock_ctx),
+                ):
+                    result = umu_proton.get_umu_proton(
+                        self.env, self.test_session_pools
+                    )
+
+                self.assertIs(result, self.env)
+                self.assertEqual(self.env["PROTONPATH"], str(umu_latest))
+                mock_fetch.assert_not_called()
+                mock_install.assert_not_called()
+
+    def test_umu_latest_offline_skips_broken_dir_and_falls_back(self):
+        """Test _get_from_compat skips broken UMU-Latest and falls back to UMU-Proton."""
+        os.environ["PROTONPATH"] = umu_proton.ProtonVersion.UMULatest.value
+        broken_latest = self.test_umu_compat.joinpath("UMU-Latest")
+        broken_latest.mkdir(parents=True, exist_ok=True)
+        fallback = self.test_compat.joinpath("UMU-Proton-10.0-4")
+        fallback.mkdir(parents=True, exist_ok=True)
+
+        result = umu_proton._get_from_compat(
+            self.env, (self.test_umu_compat, self.test_compat)
+        )
+
+        self.assertIs(result, self.env)
+        self.assertEqual(self.env["PROTONPATH"], str(fallback))
 
     def test_steamcompat_nodir(self):
         """Test _get_from_compat when Proton doesn't exist in compat dir.
