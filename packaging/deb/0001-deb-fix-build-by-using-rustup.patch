@@ -20,15 +20,15 @@ index 1ad390ff..e4088650 100644
  
  # If this is changed to umu (uppercase), `uninstall` target will also remove the SLR directory
  INSTALLDIR ?= umu
-@@ -84,6 +85,7 @@ else
- umu-install: umu-dist-install umu-delta-install umu-docs-install
+@@ -91,6 +92,7 @@ else
+ umu-install: umu-dist-install umu-delta-install umu-docs-install umu-desktop-install
  endif
  
 +URLLIB3_URL := https://github.com/urllib3/urllib3/releases/download/2.5.0/urllib3-2.5.0-py3-none-any.whl
  
  $(OBJDIR)/.build-umu-vendored: | $(OBJDIR)
  	$(info :: Building vendored dependencies )
-@@ -92,10 +94,7 @@ $(OBJDIR)/.build-umu-vendored: | $(OBJDIR)
+@@ -99,10 +101,7 @@ $(OBJDIR)/.build-umu-vendored: | $(OBJDIR)
  		cd subprojects/pyzstd && $(PYTHON_INTERPRETER) -m build -wn -C=--build-option=--dynamic-link-zstd --outdir=$(OBJDIR); \
  	fi
  	@if [ "$(USE_SYSTEM_URLLIB)" != "xtrue" ]; then \
@@ -40,7 +40,7 @@ index 1ad390ff..e4088650 100644
  	fi
  	touch $(@)
  
-@@ -109,7 +109,7 @@ umu-vendored-install: umu-vendored
+@@ -117,7 +116,7 @@ umu-vendored-install: umu-vendored
  		find $(DESTDIR)$(PYTHONDIR)/umu/_vendor -type d -name pyzstd | xargs -I {} mv {} $(DESTDIR)$(PYTHONDIR)/umu/_vendor; \
  	fi
  	@if [ "$(USE_SYSTEM_URLLIB)" != "xtrue" ]; then \
@@ -49,7 +49,7 @@ index 1ad390ff..e4088650 100644
  		find $(DESTDIR)$(PYTHONDIR)/umu/_vendor -type d -name urllib3 | xargs -I {} mv {} $(DESTDIR)$(PYTHONDIR)/umu/_vendor; \
  	fi
  	@if [ "$(USE_SYSTEM_PYZSTD)" != "xtrue" ] || [ "$(USE_SYSTEM_URLLIB)" != "xtrue" ]; then \
-@@ -173,10 +173,17 @@ zipapp-install: zipapp
+@@ -181,10 +180,17 @@ zipapp-install: zipapp
  	@echo "Standalone application 'umu-run' created at '$(DESTDIR)$(PREFIX)/bin'"
  
  PYTHON_PLATFORM_TAG = $(shell $(PYTHON_INTERPRETER) -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')

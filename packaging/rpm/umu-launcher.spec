@@ -105,6 +105,7 @@ make DESTDIR=%{buildroot} PYTHONDIR=%{python3_sitelib} install
 
 %files
 %{_bindir}/umu-run
+%{_datadir}/applications/umu-launcher.desktop
 %{_datadir}/man/*
 %{python3_sitelib}/umu*
 

@@ -65,6 +65,13 @@ umu-docs-install: umu-docs
 	install -m644 $(OBJDIR)/umu.5 $(DESTDIR)$(MANDIR)/man5/umu.5
 
 
+.PHONY: umu-desktop-install
+umu-desktop-install:
+	$(info :: Installing umu desktop entry )
+	install -d $(DESTDIR)$(DATADIR)/applications
+	install -m644 packaging/umu-launcher.desktop $(DESTDIR)$(DATADIR)/applications/umu-launcher.desktop
+
+
 $(OBJDIR)/.build-umu-dist: | $(OBJDIR)
 	$(info :: Building umu )
 	$(PYTHON_INTERPRETER) -m build --wheel --skip-dependency-check --no-isolation --outdir=$(OBJDIR)
@@ -81,7 +88,7 @@ umu-dist-install: umu-dist
 ifeq ($(FLATPAK), xtrue)
 umu-install: umu-dist-install umu-delta-install
 else
-umu-install: umu-dist-install umu-delta-install umu-docs-install
+umu-install: umu-dist-install umu-delta-install umu-docs-install umu-desktop-install
 endif
 
 
