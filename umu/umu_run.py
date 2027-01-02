@@ -323,17 +323,13 @@ def set_env(
     env["UMU_NO_PROTON"] = os.environ.get("UMU_NO_PROTON") or ""
     env["RUNTIMEPATH"] = runtime_path
 
-    # Temporary directories must be usable from inside the container
+    # Temporary directories must be absolute and exist for the container
     for var in ("TMPDIR", "TEMP", "TMP", "TEMPDIR") if runtime_path else ():
         val = env.get(var) or os.environ.get(var)
         if not val:
             continue
         path = Path(val)
-        if (
-            not path.is_absolute()
-            or not os.path.isdir(path)  # noqa: PTH112
-            or Path("/tmp") in path.resolve().parents  # nosec B108
-        ):
+        if not path.is_absolute() or not os.path.isdir(path):  # noqa: PTH112
             log.debug("Replacing %s='%s' with '/tmp' for container", var, val)
             env[var] = "/tmp"  # nosec B108
 

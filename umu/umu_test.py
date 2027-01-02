@@ -3982,34 +3982,24 @@ class TestGameLauncher(unittest.TestCase):
         return {env.get(name) for name in names}
 
     def test_set_env_tmpdir_replaced(self):
-        """Test set_env replaces unusable temp directories with /tmp."""
-        with TemporaryDirectory(dir="/tmp") as host_tmp:
-            pam_tmp = Path(host_tmp, "user", "1000")
-            nix_tmp = Path(host_tmp, "nix-shell-1-0")
-            pam_tmp.mkdir(parents=True)
-            nix_tmp.mkdir()
-            for tmpdir in (
-                str(pam_tmp),
-                str(nix_tmp),
-                f"{host_tmp}/missing",
-                "/nonexistent/umu",
-                "relative/tmp",
-            ):
-                with self.subTest(tmpdir=tmpdir):
-                    result = self._set_env_tmpdir(tmpdir, self.test_runtime_default[1])
-                    self.assertEqual(result, {"/tmp"})
+        """Test set_env replaces missing or relative temp directories with /tmp."""
+        for tmpdir in ("/nonexistent/umu", "relative/tmp"):
+            with self.subTest(tmpdir=tmpdir):
+                result = self._set_env_tmpdir(tmpdir, self.test_runtime_default[1])
+                self.assertEqual(result, {"/tmp"})
 
     def test_set_env_tmpdir_unchanged(self):
-        """Test set_env leaves usable temp directories and host launches alone."""
+        """Test set_env leaves existing temp directories and host launches alone."""
         runtime = self.test_runtime_default[1]
-        for tmpdir, runtime_path in (
-            ("/tmp", runtime),
-            ("/usr", runtime),
-            ("/nonexistent/umu", ""),
-        ):
-            with self.subTest(tmpdir=tmpdir, runtime_path=runtime_path):
-                result = self._set_env_tmpdir(tmpdir, runtime_path)
-                self.assertEqual(result, {None})
+        with TemporaryDirectory(dir="/tmp") as host_tmp:
+            for tmpdir, runtime_path in (
+                ("/tmp", runtime),
+                (host_tmp, runtime),
+                ("/nonexistent/umu", ""),
+            ):
+                with self.subTest(tmpdir=tmpdir, runtime_path=runtime_path):
+                    result = self._set_env_tmpdir(tmpdir, runtime_path)
+                    self.assertEqual(result, {None})
 
     def test_setup_pfx_mv(self):
         """Test setup_pfx when moving the WINEPREFIX after creating it.
